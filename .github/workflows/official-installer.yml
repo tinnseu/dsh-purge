@@ -36,6 +36,9 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: official-installer-${{ github.event.pull_request.number || github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   signed-installer:
     runs-on: windows-latest
@@ -58,6 +61,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+          cache: npm
       - if: inputs.candidate == ''
         name: Build PR candidate with Windows worker
         shell: bash

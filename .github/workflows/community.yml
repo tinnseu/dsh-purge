@@ -6,6 +6,9 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: community-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -58,12 +61,21 @@ jobs:
           cache: npm
       - run: npm ci --ignore-scripts --legacy-peer-deps
         env: *npm-ci-cache
+      - name: Cache official DSH and Playwright tarballs
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/purge-fixture-npm
+          key: purge-fixtures-v1-injection-${{ matrix.dsh }}-${{ runner.os }}-${{ hashFiles('.github/workflows/community.yml') }}
+          restore-keys: |
+            purge-fixtures-v1-injection-${{ matrix.dsh }}-${{ runner.os }}-
+            purge-fixtures-v1-injection-
       - name: Toggle injection and reload the shipped panel in an isolated official DSH profile
         env:
           DSH_VERSION: ${{ matrix.dsh }}
         run: |
+          fixture_cache="$(node -p "require('node:path').join(require('node:os').homedir(), '.cache', 'purge-fixture-npm')")"
           prefix="$RUNNER_TEMP/purge-injection"
-          npm install --prefix "$prefix" --ignore-scripts --no-audit --no-fund "@deepseek-ai/dsh@$DSH_VERSION" playwright-core@1.60.0
+          npm_config_cache="$fixture_cache" npm install --prefer-offline --prefix "$prefix" --ignore-scripts --no-audit --no-fund "@deepseek-ai/dsh@$DSH_VERSION" playwright-core@1.60.0
           node test/fixtures/preset-native.mjs "$prefix"
           node test/fixtures/injection-panel.mjs "$prefix"
 
@@ -84,6 +96,19 @@ jobs:
             test/fixtures/rewind-session/package-lock.json
       - run: npm ci --ignore-scripts --legacy-peer-deps
         env: *npm-ci-cache
+      - name: Cache Electron runtime binary
+        if: runner.os != 'Linux'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/purge-electron
+          key: electron-44.7.0-${{ runner.os }}-${{ runner.arch }}
+      - name: Cache official DSH fixture tarballs
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/purge-fixture-npm
+          key: purge-fixtures-v1-installer-${{ runner.os }}-${{ hashFiles('.github/workflows/community.yml') }}
+          restore-keys: |
+            purge-fixtures-v1-installer-${{ runner.os }}-
       - name: Verify legacy rewind history against the published DSH session runtime
         env: *npm-ci-cache
         run: |
@@ -100,10 +125,11 @@ jobs:
         shell: bash
         run: |
           set -eu
+          fixture_cache="$(node -p "require('node:path').join(require('node:os').homedir(), '.cache', 'purge-fixture-npm')")"
           prefix="$RUNNER_TEMP/purge-owner-host"
-          npm install --prefix "$prefix" --ignore-scripts --no-audit --no-fund @deepseek-ai/dsh@0.2.2-rc.5
+          npm_config_cache="$fixture_cache" npm install --prefer-offline --prefix "$prefix" --ignore-scripts --no-audit --no-fund @deepseek-ai/dsh@0.2.2-rc.5
           node scripts/check-config-owner.mjs "$prefix"
-          npm install --prefix "$prefix" --ignore-scripts --no-audit --no-fund pnpm@10.32.1
+          npm_config_cache="$fixture_cache" npm install --prefer-offline --prefix "$prefix" --ignore-scripts --no-audit --no-fund pnpm@10.32.1
           node scripts/check-desktop-profile-update.mjs "$prefix"
       - name: Windows PowerShell 5.1 installer wrapper
         if: runner.os == 'Windows'
@@ -117,11 +143,20 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
+          $fixtureCache = node -p "require('node:path').join(require('node:os').homedir(), '.cache', 'purge-fixture-npm')"
+          $electronCache = node -p "require('node:path').join(require('node:os').homedir(), '.cache', 'purge-electron')"
           $runtime = Join-Path ([IO.Path]::GetTempPath()) 'purge-electron'
-          npm install --prefix $runtime --no-package-lock --no-audit --no-fund electron@44.7.0
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node (Join-Path $runtime 'node_modules/electron/install.js')
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:npm_config_cache = $fixtureCache
+          $env:electron_config_cache = $electronCache
+          $env:ELECTRON_CACHE = $electronCache
+          npm install --prefer-offline --prefix $runtime --no-package-lock --no-audit --no-fund electron@44.7.0
+          $installExit = $LASTEXITCODE
+          if ($installExit -eq 0) {
+            node (Join-Path $runtime 'node_modules/electron/install.js')
+            $installExit = $LASTEXITCODE
+          }
+          Remove-Item Env:npm_config_cache, Env:electron_config_cache, Env:ELECTRON_CACHE -ErrorAction SilentlyContinue
+          if ($installExit -ne 0) { exit $installExit }
           $env:PURGE_ELECTRON_EXEC = Join-Path $runtime 'node_modules/electron/dist/electron.exe'
           if (-not (Test-Path -LiteralPath $env:PURGE_ELECTRON_EXEC)) { throw 'Electron binary was not installed' }
           powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check-windows-job-handoff.ps1 -ElectronExe $env:PURGE_ELECTRON_EXEC -SourceRoot $PWD.Path
@@ -143,9 +178,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          fixture_cache="$(node -p "require('node:path').join(require('node:os').homedir(), '.cache', 'purge-fixture-npm')")"
+          electron_cache="$(node -p "require('node:path').join(require('node:os').homedir(), '.cache', 'purge-electron')")"
           runtime="$RUNNER_TEMP/purge-electron"
-          npm install --prefix "$runtime" --no-package-lock --no-audit --no-fund electron@44.7.0
-          node "$runtime/node_modules/electron/install.js"
+          npm_config_cache="$fixture_cache" electron_config_cache="$electron_cache" ELECTRON_CACHE="$electron_cache" npm install --prefer-offline --prefix "$runtime" --no-package-lock --no-audit --no-fund electron@44.7.0
+          electron_config_cache="$electron_cache" ELECTRON_CACHE="$electron_cache" node "$runtime/node_modules/electron/install.js"
           export PURGE_ELECTRON_EXEC="$runtime/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron"
           npm run test:electron
           node scripts/check-update-runtime.mjs
@@ -154,8 +191,9 @@ jobs:
         shell: bash
         run: |
           set -eu
+          fixture_cache="$(node -p "require('node:path').join(require('node:os').homedir(), '.cache', 'purge-fixture-npm')")"
           prefix="$RUNNER_TEMP/native-permission-upgrade"
-          npm install --prefix "$prefix" --ignore-scripts --no-audit --no-fund @deepseek-ai/dsh-sandbox-local@0.2.2-rc.5
+          npm_config_cache="$fixture_cache" npm install --prefer-offline --prefix "$prefix" --ignore-scripts --no-audit --no-fund @deepseek-ai/dsh-sandbox-local@0.2.2-rc.5
           node scripts/check-retired-permission-upgrade.mjs "$prefix"
       - name: Real Linux root and service-user audit ownership
         if: runner.os == 'Linux'
@@ -176,14 +214,22 @@ jobs:
           cache: npm
       - run: npm ci --ignore-scripts --legacy-peer-deps
         env: *npm-ci-cache
+      - name: Cache official DSH fixture tarballs
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/purge-fixture-npm
+          key: purge-fixtures-v1-linux-runtime-${{ runner.os }}-${{ hashFiles('.github/workflows/community.yml') }}
+          restore-keys: |
+            purge-fixtures-v1-linux-runtime-${{ runner.os }}-
       - name: Actual Linux npm host installation and rollback
         shell: bash
         run: |
           set -euo pipefail
+          fixture_cache="$(node -p "require('node:path').join(require('node:os').homedir(), '.cache', 'purge-fixture-npm')")"
           export PURGE_TEST_LINUX_ROOT="$RUNNER_TEMP/purge-linux-official"
           mkdir -p "$PURGE_TEST_LINUX_ROOT"
           touch "$PURGE_TEST_LINUX_ROOT/.purge-test-only"
-          npm install --global --prefix "$PURGE_TEST_LINUX_ROOT" --no-package-lock --no-audit --no-fund @deepseek-ai/dsh@0.2.1-rc.2 pnpm@10.32.1
+          npm_config_cache="$fixture_cache" npm install --prefer-offline --global --prefix "$PURGE_TEST_LINUX_ROOT" --no-package-lock --no-audit --no-fund @deepseek-ai/dsh@0.2.1-rc.2 pnpm@10.32.1
           export PATH="$PURGE_TEST_LINUX_ROOT/bin:$PATH"
           npm pack --ignore-scripts
           node scripts/check-linux-install-runtime.mjs "dsh-purge-community-$(node -p 'require("./package.json").version').tgz"
@@ -203,30 +249,58 @@ jobs:
           cache: npm
       - run: npm ci --ignore-scripts --legacy-peer-deps
         env: *npm-ci-cache
+      - name: Cache Electron runtime binary
+        if: runner.os != 'Linux'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/purge-electron
+          key: electron-44.7.0-${{ runner.os }}-${{ runner.arch }}
+      - name: Cache official DSH fixture tarballs
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/purge-fixture-npm
+          key: purge-fixtures-v1-npm-runtime-${{ runner.os }}-${{ hashFiles('.github/workflows/community.yml') }}
+          restore-keys: |
+            purge-fixtures-v1-npm-runtime-${{ runner.os }}-
+      - name: Cache baseline release tarballs
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/purge-baseline-tgz
+          key: purge-baseline-tgz-v1-1.6.36-1.7.26-${{ runner.os }}
       - name: Actual official host upgrade, rollback and failed rollback recovery
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          fixture_cache="$(node -p "require('node:path').join(require('node:os').homedir(), '.cache', 'purge-fixture-npm')")"
+          baseline_cache="$(node -p "require('node:path').join(require('node:os').homedir(), '.cache', 'purge-baseline-tgz')")"
+          mkdir -p "$baseline_cache" "$RUNNER_TEMP/purge-baseline"
           export PURGE_TEST_NPM_ROOT="$RUNNER_TEMP/purge-npm-official"
           mkdir -p "$PURGE_TEST_NPM_ROOT"
           touch "$PURGE_TEST_NPM_ROOT/.purge-test-only"
-          npm install --prefix "$PURGE_TEST_NPM_ROOT" --no-package-lock --no-audit --no-fund @deepseek-ai/dsh@0.2.1-rc.2 pnpm@10.32.1
+          npm_config_cache="$fixture_cache" npm install --prefer-offline --prefix "$PURGE_TEST_NPM_ROOT" --no-package-lock --no-audit --no-fund @deepseek-ai/dsh@0.2.1-rc.2 pnpm@10.32.1
           node --expose-internals test/fixtures/preset-ownership/run.mjs "$PURGE_TEST_NPM_ROOT"
           export PATH="$PURGE_TEST_NPM_ROOT/node_modules/.bin:$PATH"
-          gh release download v1.6.36 --repo kingcharleslzy-ai/dsh-purge --pattern dsh-purge-community-1.6.36.tgz --dir "$RUNNER_TEMP/purge-baseline"
+          if [ ! -s "$baseline_cache/dsh-purge-community-1.6.36.tgz" ]; then
+            gh release download v1.6.36 --repo kingcharleslzy-ai/dsh-purge --pattern dsh-purge-community-1.6.36.tgz --dir "$baseline_cache"
+          fi
+          cp "$baseline_cache/dsh-purge-community-1.6.36.tgz" "$RUNNER_TEMP/purge-baseline/dsh-purge-community-1.6.36.tgz"
           npm pack --ignore-scripts
           node scripts/check-npm-install-runtime.mjs "$RUNNER_TEMP/purge-baseline/dsh-purge-community-1.6.36.tgz" "dsh-purge-community-$(node -p 'require("./package.json").version').tgz"
-          gh release download v1.7.26 --repo kingcharleslzy-ai/dsh-purge --pattern dsh-purge-community-1.7.26.tgz --dir "$RUNNER_TEMP/purge-baseline"
+          if [ ! -s "$baseline_cache/dsh-purge-community-1.7.26.tgz" ]; then
+            gh release download v1.7.26 --repo kingcharleslzy-ai/dsh-purge --pattern dsh-purge-community-1.7.26.tgz --dir "$baseline_cache"
+          fi
+          cp "$baseline_cache/dsh-purge-community-1.7.26.tgz" "$RUNNER_TEMP/purge-baseline/dsh-purge-community-1.7.26.tgz"
           node test/fixtures/upgrade-imports.mjs "$RUNNER_TEMP/purge-baseline/dsh-purge-community-1.7.26.tgz" "dsh-purge-community-$(node -p 'require("./package.json").version').tgz"
           PURGE_TEST_HOST="$PURGE_TEST_NPM_ROOT/node_modules/@deepseek-ai" node scripts/check-native-skills-runtime.mjs
           export PURGE_LINK_TEST_CLI="$PURGE_TEST_NPM_ROOT/node_modules/@deepseek-ai/dsh/lib/bin.js"
           export PURGE_LINK_TEST_PNPM="$PURGE_TEST_NPM_ROOT/node_modules/pnpm/bin/pnpm.cjs"
           engine="$(command -v node)"
           if [ "$RUNNER_OS" != Linux ]; then
-            npm install --prefix "$RUNNER_TEMP/linked-electron" --no-package-lock --no-audit --no-fund electron@44.7.0
-            node "$RUNNER_TEMP/linked-electron/node_modules/electron/install.js"
+            electron_cache="$(node -p "require('node:path').join(require('node:os').homedir(), '.cache', 'purge-electron')")"
+            npm_config_cache="$fixture_cache" electron_config_cache="$electron_cache" ELECTRON_CACHE="$electron_cache" npm install --prefer-offline --prefix "$RUNNER_TEMP/linked-electron" --no-package-lock --no-audit --no-fund electron@44.7.0
+            electron_config_cache="$electron_cache" ELECTRON_CACHE="$electron_cache" node "$RUNNER_TEMP/linked-electron/node_modules/electron/install.js"
             if [ "$RUNNER_OS" = Windows ]; then
               engine="$RUNNER_TEMP/linked-electron/node_modules/electron/dist/electron.exe"
             else
@@ -253,13 +327,27 @@ jobs:
           cache: npm
       - run: npm ci --ignore-scripts --legacy-peer-deps
         env: *npm-ci-cache
+      - name: Cache Electron runtime binary
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/purge-electron
+          key: electron-44.7.0-${{ runner.os }}-${{ runner.arch }}
+      - name: Cache official DSH fixture tarballs
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/purge-fixture-npm
+          key: purge-fixtures-v1-native-prompt-${{ runner.os }}-${{ hashFiles('.github/workflows/community.yml') }}
+          restore-keys: |
+            purge-fixtures-v1-native-prompt-${{ runner.os }}-
       - name: Official prompt and persona services in isolated Electron
         shell: bash
         run: |
           set -euo pipefail
+          fixture_cache="$(node -p "require('node:path').join(require('node:os').homedir(), '.cache', 'purge-fixture-npm')")"
+          electron_cache="$(node -p "require('node:path').join(require('node:os').homedir(), '.cache', 'purge-electron')")"
           runtime="$RUNNER_TEMP/purge-native-prompt-022"
-          npm install --prefix "$runtime" --ignore-scripts --no-audit --no-fund @deepseek-ai/cordis@4.1.0 @deepseek-ai/dsh-system-prompt@0.2.2-rc.1 @deepseek-ai/dsh-persona@0.2.2-rc.1 @deepseek-ai/dsh-tools@0.2.2-rc.1 electron@44.7.0
-          node "$runtime/node_modules/electron/install.js"
+          npm_config_cache="$fixture_cache" npm install --prefer-offline --prefix "$runtime" --ignore-scripts --no-audit --no-fund @deepseek-ai/cordis@4.1.0 @deepseek-ai/dsh-system-prompt@0.2.2-rc.1 @deepseek-ai/dsh-persona@0.2.2-rc.1 @deepseek-ai/dsh-tools@0.2.2-rc.1 electron@44.7.0
+          electron_config_cache="$electron_cache" ELECTRON_CACHE="$electron_cache" node "$runtime/node_modules/electron/install.js"
           export PURGE_TEST_HOST="$runtime/node_modules/@deepseek-ai"
           export PURGE_ELECTRON_EXEC="$runtime/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron"
           if [ "$RUNNER_OS" = Windows ]; then
@@ -267,7 +355,7 @@ jobs:
           fi
           node scripts/check-native-prompt-electron.mjs
           prompt030="$RUNNER_TEMP/purge-native-prompt-030"
-          npm install --prefix "$prompt030" --ignore-scripts --no-audit --no-fund @deepseek-ai/dsh-system-prompt@0.3.0-rc.1
+          npm_config_cache="$fixture_cache" npm install --prefer-offline --prefix "$prompt030" --ignore-scripts --no-audit --no-fund @deepseek-ai/dsh-system-prompt@0.3.0-rc.1
           node scripts/check-prompt-030.mjs "$prompt030"
           ELECTRON_RUN_AS_NODE=1 "$PURGE_ELECTRON_EXEC" scripts/check-evidence-tools-runtime.mjs "$runtime"
       - name: Fresh-install and legacy-prompt migration (Windows/macOS)
@@ -276,8 +364,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          fixture_cache="$(node -p "require('node:path').join(require('node:os').homedir(), '.cache', 'purge-fixture-npm')")"
           prompt030rc2="$RUNNER_TEMP/purge-native-prompt-030rc2"
-          npm install --prefix "$prompt030rc2" --ignore-scripts --no-audit --no-fund @deepseek-ai/dsh-system-prompt@0.3.0-rc.2
+          npm_config_cache="$fixture_cache" npm install --prefer-offline --prefix "$prompt030rc2" --ignore-scripts --no-audit --no-fund @deepseek-ai/dsh-system-prompt@0.3.0-rc.2
           node scripts/check-fresh-session-030.mjs "$prompt030rc2"
 
   windows-web-acceptance:
@@ -299,14 +388,22 @@ jobs:
         env: *npm-ci-cache
       - run: npm --prefix packages/purge-panel ci --ignore-scripts --legacy-peer-deps
         env: *npm-ci-cache
+      - name: Cache official DSH and Playwright tarballs
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/purge-fixture-npm
+          key: purge-fixtures-v1-win-web-${{ runner.os }}-${{ hashFiles('.github/workflows/community.yml') }}
+          restore-keys: |
+            purge-fixtures-v1-win-web-${{ runner.os }}-
       - name: Install isolated official host and published rewind client
         shell: bash
         run: |
           set -euo pipefail
+          fixture_cache="$(node -p "require('node:path').join(require('node:os').homedir(), '.cache', 'purge-fixture-npm')")"
           prefix="$RUNNER_TEMP/dsh-web-test"
-          npm install --prefix "$prefix" --ignore-scripts --no-audit --no-fund @deepseek-ai/dsh@0.2.2-rc.3 playwright-core@1.56.1
+          npm_config_cache="$fixture_cache" npm install --prefer-offline --prefix "$prefix" --ignore-scripts --no-audit --no-fund @deepseek-ai/dsh@0.2.2-rc.3 playwright-core@1.56.1
           cd "$prefix"
-          archive=$(npm pack --ignore-scripts --silent dsh-rewind-plugin@0.24.0)
+          archive=$(npm_config_cache="$fixture_cache" npm pack --prefer-offline --ignore-scripts --silent dsh-rewind-plugin@0.24.0)
           mkdir node_modules/dsh-rewind-plugin
           tar -xzf "$archive" --strip-components=1 -C node_modules/dsh-rewind-plugin
       - name: Official DSH authentication, command menus and native file chooser
@@ -325,6 +422,7 @@ jobs:
         shell: bash
         run: |
           set -eu
+          fixture_cache="$(node -p "require('node:path').join(require('node:os').homedir(), '.cache', 'purge-fixture-npm')")"
           prefix="$RUNNER_TEMP/purge-alpha-owner"
-          npm install --prefix "$prefix" --ignore-scripts --no-audit --no-fund @deepseek-ai/dsh@0.2.3-alpha.2 playwright-core@1.56.1
+          npm_config_cache="$fixture_cache" npm install --prefer-offline --prefix "$prefix" --ignore-scripts --no-audit --no-fund @deepseek-ai/dsh@0.2.3-alpha.2 playwright-core@1.56.1
           node scripts/check-web-owner-menu.mjs "$prefix" --owner-only
