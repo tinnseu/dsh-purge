@@ -18,19 +18,73 @@ jobs:
     outputs:
       artifact_id: ${{ steps.upload.outputs.artifact_id }}
     steps:
+      - name: Zero-checkout preflight check against live market
+        if: github.event_name == 'schedule'
+        id: preflight
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node --input-type=module - <<'EOF'
+          import fs from "node:fs";
+          const emit = (skip) => fs.appendFileSync(process.env.GITHUB_OUTPUT, `skip_build=${skip}\n`);
+          try {
+            const headers = { "user-agent": "purge-community-market-preflight", accept: "application/vnd.github+json" };
+            if (process.env.GH_TOKEN) headers.authorization = `Bearer ${process.env.GH_TOKEN}`;
+            const [relRes, spicyRes, voiceRes, liveRes] = await Promise.all([
+              fetch("https://api.github.com/repos/kingcharleslzy-ai/dsh-purge/releases?per_page=100", { headers, signal: AbortSignal.timeout(15000) }),
+              fetch("https://kingcharleslzy-ai.github.io/DSH-Spicy/index.json", { signal: AbortSignal.timeout(15000), redirect: "error" }),
+              fetch("https://raw.githubusercontent.com/kingcharleslzy-ai/dsh-purge/master/market/breeze-voice.json", { signal: AbortSignal.timeout(15000) }),
+              fetch("https://kingcharleslzy-ai.github.io/dsh-purge/index.json", { signal: AbortSignal.timeout(15000), redirect: "error" }),
+            ]);
+            if (!relRes.ok || !spicyRes.ok || !voiceRes.ok || !liveRes.ok) {
+              throw Error(`HTTP status ${relRes.status}/${spicyRes.status}/${voiceRes.status}/${liveRes.status}`);
+            }
+            const [releases, spicy, voice, live] = await Promise.all([relRes.json(), spicyRes.json(), voiceRes.json(), liveRes.json()]);
+            const tagRe = /^v1\.(?:[7-9]|[1-9]\d)\.\d+$|^v1\.6\.(?:[5-9]|[1-9]\d)$|^v[2-9]\d*\.\d+\.\d+$/;
+            const expectedPurge = releases
+              .filter((r) => !r.draft && !r.prerelease && tagRe.test(r.tag_name) && r.assets?.some((a) => a.name === `dsh-purge-community-${r.tag_name.slice(1)}.tgz`))
+              .map((r) => ({ version: r.tag_name.slice(1), publishTimestamp: Math.floor(Date.parse(r.published_at) / 1000) }))
+              .sort((a, b) => b.publishTimestamp - a.publishTimestamp);
+            const livePurge = (live.plugins?.find((p) => p.name === "dsh-purge-community")?.versions || [])
+              .map((v) => ({ version: v.version, publishTimestamp: v.publishTimestamp }));
+            const spicyQwen = spicy.plugins?.find((p) => p.name === "dsh-qwen-studio");
+            const liveQwen = live.plugins?.find((p) => p.name === "dsh-qwen-studio");
+            const liveVoice = live.plugins?.find((p) => p.name === "dsh-breeze-voice");
+            const unchanged =
+              expectedPurge.length > 0 &&
+              JSON.stringify(expectedPurge) === JSON.stringify(livePurge) &&
+              Boolean(spicyQwen) &&
+              JSON.stringify(spicyQwen) === JSON.stringify(liveQwen) &&
+              JSON.stringify(voice) === JSON.stringify(liveVoice) &&
+              JSON.stringify(spicy.metadata ?? null) === JSON.stringify(live.metadata ?? null);
+            console.log(`Market preflight: purge_versions=${expectedPurge.length}/${livePurge.length}, unchanged=${unchanged}`);
+            emit(unchanged ? "true" : "false");
+          } catch (err) {
+            console.warn("Market preflight fallback to full build:", err.message);
+            emit("false");
+          }
+          EOF
       - uses: actions/checkout@v4
+        if: steps.preflight.outputs.skip_build != 'true'
         with:
           fetch-depth: 0
       - uses: actions/setup-node@v4
+        if: steps.preflight.outputs.skip_build != 'true'
         with:
           node-version: 22
-      - run: npm --prefix market ci --ignore-scripts --legacy-peer-deps
-      - run: node scripts/build-market.mjs
+          cache: npm
+          cache-dependency-path: market/package-lock.json
+      - if: steps.preflight.outputs.skip_build != 'true'
+        run: npm --prefix market ci --ignore-scripts --legacy-peer-deps
+      - if: steps.preflight.outputs.skip_build != 'true'
+        run: node scripts/build-market.mjs
         env:
           GH_TOKEN: ${{ github.token }}
-      - run: node market/validate.mjs market-dist/index.json
+      - if: steps.preflight.outputs.skip_build != 'true'
+        run: node market/validate.mjs market-dist/index.json
       - name: Compare scheduled build with live market
-        if: github.event_name == 'schedule'
+        if: github.event_name == 'schedule' && steps.preflight.outputs.skip_build != 'true'
         id: compare
         shell: bash
         run: |
@@ -44,7 +98,7 @@ jobs:
           echo 'unchanged=true' >> "$GITHUB_OUTPUT"
       - uses: actions/upload-pages-artifact@v3
         id: upload
-        if: steps.compare.outputs.unchanged != 'true'
+        if: steps.preflight.outputs.skip_build != 'true' && steps.compare.outputs.unchanged != 'true'
         with:
           path: market-dist
 

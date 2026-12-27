@@ -7,7 +7,90 @@ on:
 permissions:
   contents: read
 jobs:
-  test:
+  changes:
+    name: Changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      mode: ${{ steps.detect.outputs.mode }}
+      docs: ${{ steps.detect.outputs.docs }}
+      test_suite: ${{ steps.detect.outputs.test_suite }}
+      panel: ${{ steps.detect.outputs.panel }}
+      core: ${{ steps.detect.outputs.core }}
+    steps:
+      - uses: actions/checkout@v4
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Detect affected job groups
+        id: detect
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          node --input-type=module - <<'EOF'
+          import fs from "node:fs";
+          import { execFileSync } from "node:child_process";
+
+          const writeOutputs = (mode, docs, testSuite, panel, core) => {
+            console.log(`Changes gate: mode=${mode} docs=${docs} test_suite=${testSuite} panel=${panel} core=${core}`);
+            fs.appendFileSync(
+              process.env.GITHUB_OUTPUT,
+              `mode=${mode}\ndocs=${docs}\ntest_suite=${testSuite}\npanel=${panel}\ncore=${core}\n`
+            );
+          };
+
+          if (process.env.EVENT_NAME !== "pull_request") {
+            writeOutputs("core", "false", "true", "true", "true");
+            process.exit(0);
+          }
+
+          let files = [];
+          try {
+            execFileSync("git", ["rev-parse", "--verify", "HEAD^2"], { stdio: "ignore" });
+            const out = execFileSync("git", ["diff", "--name-only", "HEAD^1", "HEAD"], { encoding: "utf8" });
+            files = out.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+          } catch (err) {
+            console.warn("Could not diff merge commit parents; failing open to core:", err.message);
+            writeOutputs("core", "false", "true", "true", "true");
+            process.exit(0);
+          }
+
+          if (!files.length) {
+            writeOutputs("core", "false", "true", "true", "true");
+            process.exit(0);
+          }
+
+          console.log("Changed files:", files);
+          const isRuntimeMarkdown = (f) =>
+            f.startsWith("lib/") || f.startsWith("skills/") || f.startsWith("presets/") || f.startsWith("test/");
+          const isDoc = (f) =>
+            !isRuntimeMarkdown(f) && (
+              f === "LICENSE" ||
+              f === "NOTICE.md" ||
+              f === "CONTRIBUTORS.md" ||
+              f === ".github/contributors.json" ||
+              f.startsWith("docs/") ||
+              f.endsWith(".md")
+            );
+          const isPanel = (f) => f.startsWith("packages/purge-panel/");
+          const isWorkflow = (f) => f.startsWith(".github/workflows/");
+
+          if (files.every(isDoc)) {
+            writeOutputs("docs_only", "true", "false", "false", "false");
+          } else if (files.every((f) => isWorkflow(f) || isDoc(f))) {
+            writeOutputs("ci_only", "false", "true", "false", "false");
+          } else if (files.every((f) => isPanel(f) || isWorkflow(f) || isDoc(f))) {
+            writeOutputs("panel_only", "false", "true", "true", "false");
+          } else {
+            writeOutputs("core", "false", "true", "true", "true");
+          }
+          EOF
+
+  docs:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.docs == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -15,6 +98,26 @@ jobs:
         # Keep temporary host and Electron downloads out of the lockfile cache.
         env: &npm-ci-cache
           npm_config_cache: ${{ runner.temp }}/purge-npm-ci
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --ignore-scripts --legacy-peer-deps
+        env: *npm-ci-cache
+      - run: npm run check:docs
+      - run: node scripts/update-contributors.mjs --check
+      - run: node --test test/install-docs.test.mjs
+      - name: Verify packaged screenshot manifest targets exist
+        run: |
+          node -e 'const fs=require("fs");for(const p of JSON.parse(fs.readFileSync("screenshots.json","utf8")))if(!fs.statSync(p).isFile())throw Error("Missing screenshot "+p);'
+
+  test:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.test_suite != 'false' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        env: *npm-ci-cache
         with:
           node-version: 22
           cache: npm
@@ -41,6 +144,8 @@ jobs:
       - run: npm pack --ignore-scripts
 
   injection-panel:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.panel != 'false' }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -68,6 +173,8 @@ jobs:
           node test/fixtures/injection-panel.mjs "$prefix"
 
   installer:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.core != 'false' }}
     strategy:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
@@ -166,6 +273,8 @@ jobs:
         run: node --test test/prompt-preservation.test.mjs
 
   linux-runtime:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.core != 'false' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -189,6 +298,8 @@ jobs:
           node scripts/check-linux-install-runtime.mjs "dsh-purge-community-$(node -p 'require("./package.json").version').tgz"
 
   npm-runtime:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.core != 'false' }}
     strategy:
       fail-fast: false
       matrix:
@@ -239,6 +350,8 @@ jobs:
           "$engine" scripts/check-npm-alias-runtime.mjs "$RUNNER_TEMP/purge-baseline/dsh-purge-community-1.6.36.tgz" "dsh-purge-community-$(node -p 'require("./package.json").version').tgz"
 
   native-prompt-022:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.core != 'false' }}
     strategy:
       fail-fast: false
       matrix:
@@ -281,6 +394,8 @@ jobs:
           node scripts/check-fresh-session-030.mjs "$prompt030rc2"
 
   windows-web-acceptance:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.panel != 'false' }}
     runs-on: windows-2025
     timeout-minutes: 15
     steps:
@@ -328,3 +443,48 @@ jobs:
           prefix="$RUNNER_TEMP/purge-alpha-owner"
           npm install --prefix "$prefix" --ignore-scripts --no-audit --no-fund @deepseek-ai/dsh@0.2.3-alpha.2 playwright-core@1.56.1
           node scripts/check-web-owner-menu.mjs "$prefix" --owner-only
+
+  check:
+    name: Check
+    if: ${{ always() }}
+    needs:
+      - changes
+      - docs
+      - test
+      - injection-panel
+      - installer
+      - linux-runtime
+      - npm-runtime
+      - native-prompt-022
+      - windows-web-acceptance
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every gated job to pass
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          echo "$RESULTS" | jq -e '
+            .changes.result == "success" and
+            (.changes.outputs as $g |
+              ({
+                changes: "true",
+                docs: $g.docs,
+                test: $g.test_suite,
+                "injection-panel": $g.panel,
+                "windows-web-acceptance": $g.panel,
+                installer: $g.core,
+                "linux-runtime": $g.core,
+                "npm-runtime": $g.core,
+                "native-prompt-022": $g.core
+              }) as $expected |
+              all(to_entries[];
+                if $expected[.key] == "false" then
+                  .value.result == "skipped"
+                else
+                  .value.result == "success"
+                end
+              )
+            )
+          ' > /dev/null
