@@ -25,20 +25,45 @@ jobs:
         env: *npm-ci-cache
       - run: npm --prefix packages/purge-panel ci --ignore-scripts --legacy-peer-deps
         env: *npm-ci-cache
-      - run: npm run check:docs
-      - run: node scripts/update-contributors.mjs --check
+      - name: Parallel read-only docs, client, panel and syntax checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          log_dir="$(mktemp -d)"
+          pids=() titles=()
+          start() {
+            titles+=("$1")
+            shift
+            "$@" > "$log_dir/${#pids[@]}" 2>&1 &
+            pids+=($!)
+          }
+          start "check:docs" npm run check:docs
+          start "update-contributors --check" node scripts/update-contributors.mjs --check
+          start "check:client" npm run check:client
+          start "test:ui" npm run test:ui
+          start "purge-panel format:check" npm --prefix packages/purge-panel run format:check
+          start "purge-panel test" npm --prefix packages/purge-panel test
+          start "syntax & module entry check" bash -c 'node --check lib/index.js && node --check lib/core.js && node --check lib/reapply.js && node --input-type=module -e "import '\''./lib/index.js'\''"'
+          failed=0
+          for i in "${!pids[@]}"; do
+            status=0
+            wait "${pids[$i]}" || status=$?
+            echo "::group::${titles[$i]} (exit $status, ${SECONDS}s)"
+            cat "$log_dir/$i"
+            echo "::endgroup::"
+            if [ "$status" -ne 0 ]; then
+              echo "::error::${titles[$i]} failed with exit code $status"
+              failed=1
+            fi
+          done
+          rm -rf "$log_dir"
+          exit "$failed"
       - run: npm test
-      - run: npm run check:client
       - run: npm pack --ignore-scripts && node scripts/smoke.mjs
-      - run: npm run test:ui
-      - run: npm --prefix packages/purge-panel run format:check
-      - run: npm --prefix packages/purge-panel test
       - name: Settings saved from sidebar and detail in Chrome
         run: node packages/purge-panel/test/settings-entries-browser.mjs
       - name: Preset menu and environment dialog in Chrome
         run: node packages/purge-panel/test/panel-dialog-browser.mjs
-      - run: node --check lib/index.js && node --check lib/core.js && node --check lib/reapply.js && node --input-type=module -e "import './lib/index.js'"
-      - run: npm pack --ignore-scripts
 
   injection-panel:
     runs-on: ubuntu-latest
@@ -89,22 +114,63 @@ jobs:
         run: |
           npm ci --prefix test/fixtures/rewind-session --ignore-scripts
           node --test test/fixtures/rewind-session/rewind.mjs
-      - name: Full test suite
-        if: runner.os != 'Windows'
-        run: npm test
-      - name: Full Windows suite with bounded process concurrency
-        if: runner.os == 'Windows'
-        run: npm test -- --test-concurrency=2
-      - name: Save with both legacy and current entries in an isolated official DSH profile
-        if: runner.os == 'Windows' || runner.os == 'macOS'
+      - name: Full macOS suite with overlapped fixture installs
+        if: runner.os == 'macOS'
         shell: bash
         run: |
-          set -eu
+          set -euo pipefail
+          log_dir="$(mktemp -d)"
+          pids=() titles=()
+          start() {
+            titles+=("$1")
+            shift
+            "$@" > "$log_dir/${#pids[@]}" 2>&1 &
+            pids+=($!)
+          }
+          install_owner_dsh() {
+            npm_config_cache="$RUNNER_TEMP/npm-cache-owner" npm install --prefix "$RUNNER_TEMP/purge-owner-host" --ignore-scripts --no-audit --no-fund @deepseek-ai/dsh@0.2.2-rc.5
+          }
+          install_macos_electron() {
+            set -euo pipefail
+            npm_config_cache="$RUNNER_TEMP/npm-cache-mac-electron" npm install --prefix "$RUNNER_TEMP/purge-electron" --no-package-lock --no-audit --no-fund electron@44.7.0
+            node "$RUNNER_TEMP/purge-electron/node_modules/electron/install.js"
+          }
+          install_sandbox_local() {
+            npm_config_cache="$RUNNER_TEMP/npm-cache-sandbox" npm install --prefix "$RUNNER_TEMP/native-permission-upgrade" --ignore-scripts --no-audit --no-fund @deepseek-ai/dsh-sandbox-local@0.2.2-rc.5
+          }
+          start "Pre-install official DSH 0.2.2-rc.5" install_owner_dsh
+          start "Pre-install Electron 44.7.0 runtime" install_macos_electron
+          start "Pre-install dsh-sandbox-local 0.2.2-rc.5" install_sandbox_local
+
+          npm test
+
+          failed=0
+          for i in "${!pids[@]}"; do
+            status=0
+            wait "${pids[$i]}" || status=$?
+            echo "::group::${titles[$i]} (exit $status, ${SECONDS}s)"
+            cat "$log_dir/$i"
+            echo "::endgroup::"
+            if [ "$status" -ne 0 ]; then
+              echo "::error::${titles[$i]} failed with exit code $status"
+              failed=1
+            fi
+          done
+          rm -rf "$log_dir" "$RUNNER_TEMP/npm-cache-owner" "$RUNNER_TEMP/npm-cache-mac-electron" "$RUNNER_TEMP/npm-cache-sandbox"
+          if [ "$failed" -ne 0 ]; then exit 1; fi
+
           prefix="$RUNNER_TEMP/purge-owner-host"
-          npm install --prefix "$prefix" --ignore-scripts --no-audit --no-fund @deepseek-ai/dsh@0.2.2-rc.5
           node scripts/check-config-owner.mjs "$prefix"
           npm install --prefix "$prefix" --ignore-scripts --no-audit --no-fund pnpm@10.32.1
           node scripts/check-desktop-profile-update.mjs "$prefix"
+
+          export PURGE_ELECTRON_EXEC="$RUNNER_TEMP/purge-electron/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron"
+          npm run test:electron
+          node scripts/check-update-runtime.mjs
+          ELECTRON_RUN_AS_NODE=1 "$PURGE_ELECTRON_EXEC" scripts/check-bootstrap-download-runtime.mjs
+      - name: Full Windows suite with bounded process concurrency
+        if: runner.os == 'Windows'
+        run: npm test -- --test-concurrency=4
       - name: Windows PowerShell 5.1 installer wrapper
         if: runner.os == 'Windows'
         shell: powershell
@@ -113,8 +179,56 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: ./test/install-windows.ps1
+      - name: Restore historical permission edits on an official host module
+        shell: bash
+        run: |
+          set -eu
+          prefix="$RUNNER_TEMP/native-permission-upgrade"
+          if [ ! -d "$prefix/node_modules/@deepseek-ai/dsh-sandbox-local" ]; then
+            npm install --prefix "$prefix" --ignore-scripts --no-audit --no-fund @deepseek-ai/dsh-sandbox-local@0.2.2-rc.5
+          fi
+          node scripts/check-retired-permission-upgrade.mjs "$prefix"
+      - name: Real Linux root and service-user audit ownership
+        if: runner.os == 'Linux'
+        run: sudo "$(command -v node)" scripts/check-audit-ownership.mjs
+      - name: Verify packed artifact on each platform
+        run: npm pack --ignore-scripts && node scripts/smoke.mjs
+      - name: Fresh-install and legacy-prompt migration on each platform
+        run: node --test test/prompt-preservation.test.mjs
+
+  desktop-profile-owner:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        env: *npm-ci-cache
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --ignore-scripts --legacy-peer-deps
+        env: *npm-ci-cache
+      - name: Save with both legacy and current entries in an isolated official DSH profile
+        shell: bash
+        run: |
+          set -eu
+          prefix="$RUNNER_TEMP/purge-owner-host"
+          npm install --prefix "$prefix" --ignore-scripts --no-audit --no-fund @deepseek-ai/dsh@0.2.2-rc.5
+          node scripts/check-config-owner.mjs "$prefix"
+          npm install --prefix "$prefix" --ignore-scripts --no-audit --no-fund pnpm@10.32.1
+          node scripts/check-desktop-profile-update.mjs "$prefix"
+
+  electron-handoff:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        env: *npm-ci-cache
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --ignore-scripts --legacy-peer-deps
+        env: *npm-ci-cache
       - name: Real Windows Electron handoff lifecycle
-        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $runtime = Join-Path ([IO.Path]::GetTempPath()) 'purge-electron'
@@ -138,32 +252,6 @@ jobs:
           $p = Start-Process -FilePath $env:PURGE_ELECTRON_EXEC -ArgumentList 'scripts/check-bootstrap-download-runtime.mjs' -Wait -PassThru -NoNewWindow -RedirectStandardOutput $downloadLog -RedirectStandardError $downloadError
           Get-Content $downloadLog,$downloadError
           if ($p.ExitCode -ne 0) { exit $p.ExitCode }
-      - name: Real macOS Electron diagnostics and manual-quit handoff
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          set -euo pipefail
-          runtime="$RUNNER_TEMP/purge-electron"
-          npm install --prefix "$runtime" --no-package-lock --no-audit --no-fund electron@44.7.0
-          node "$runtime/node_modules/electron/install.js"
-          export PURGE_ELECTRON_EXEC="$runtime/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron"
-          npm run test:electron
-          node scripts/check-update-runtime.mjs
-          ELECTRON_RUN_AS_NODE=1 "$PURGE_ELECTRON_EXEC" scripts/check-bootstrap-download-runtime.mjs
-      - name: Restore historical permission edits on an official host module
-        shell: bash
-        run: |
-          set -eu
-          prefix="$RUNNER_TEMP/native-permission-upgrade"
-          npm install --prefix "$prefix" --ignore-scripts --no-audit --no-fund @deepseek-ai/dsh-sandbox-local@0.2.2-rc.5
-          node scripts/check-retired-permission-upgrade.mjs "$prefix"
-      - name: Real Linux root and service-user audit ownership
-        if: runner.os == 'Linux'
-        run: sudo "$(command -v node)" scripts/check-audit-ownership.mjs
-      - name: Verify packed artifact on each platform
-        run: npm pack --ignore-scripts && node scripts/smoke.mjs
-      - name: Fresh-install and legacy-prompt migration on each platform
-        run: node --test test/prompt-preservation.test.mjs
 
   linux-runtime:
     runs-on: ubuntu-latest
@@ -210,23 +298,90 @@ jobs:
         run: |
           set -euo pipefail
           export PURGE_TEST_NPM_ROOT="$RUNNER_TEMP/purge-npm-official"
-          mkdir -p "$PURGE_TEST_NPM_ROOT"
+          mkdir -p "$PURGE_TEST_NPM_ROOT" "$RUNNER_TEMP/purge-baseline"
           touch "$PURGE_TEST_NPM_ROOT/.purge-test-only"
-          npm install --prefix "$PURGE_TEST_NPM_ROOT" --no-package-lock --no-audit --no-fund @deepseek-ai/dsh@0.2.1-rc.2 pnpm@10.32.1
+          candidate="dsh-purge-community-$(node -p 'require("./package.json").version').tgz"
+
+          log_dir="$(mktemp -d)"
+          pids=() titles=()
+          start() {
+            titles+=("$1")
+            shift
+            "$@" > "$log_dir/${#pids[@]}" 2>&1 &
+            pids+=($!)
+          }
+          install_host() {
+            npm_config_cache="$RUNNER_TEMP/npm-cache-host" npm install --prefix "$PURGE_TEST_NPM_ROOT" --no-package-lock --no-audit --no-fund @deepseek-ai/dsh@0.2.1-rc.2 pnpm@10.32.1
+          }
+          install_linked_electron() {
+            set -euo pipefail
+            npm_config_cache="$RUNNER_TEMP/npm-cache-electron" npm install --prefix "$RUNNER_TEMP/linked-electron" --no-package-lock --no-audit --no-fund electron@44.7.0
+            node "$RUNNER_TEMP/linked-electron/node_modules/electron/install.js"
+          }
+          install_macos_prompt_fixtures() {
+            set -euo pipefail
+            npm_config_cache="$RUNNER_TEMP/npm-cache-prompt" npm install --prefix "$RUNNER_TEMP/purge-native-prompt-022" --ignore-scripts --no-audit --no-fund @deepseek-ai/cordis@4.1.0 @deepseek-ai/dsh-system-prompt@0.2.2-rc.1 @deepseek-ai/dsh-persona@0.2.2-rc.1 @deepseek-ai/dsh-tools@0.2.2-rc.1
+            npm_config_cache="$RUNNER_TEMP/npm-cache-prompt" npm install --prefix "$RUNNER_TEMP/purge-native-prompt-030" --ignore-scripts --no-audit --no-fund @deepseek-ai/dsh-system-prompt@0.3.0-rc.1
+            npm_config_cache="$RUNNER_TEMP/npm-cache-prompt" npm install --prefix "$RUNNER_TEMP/purge-native-prompt-030rc2" --ignore-scripts --no-audit --no-fund @deepseek-ai/dsh-system-prompt@0.3.0-rc.2
+          }
+
+          start "Install official DSH 0.2.1-rc.2 and pnpm 10.32.1" install_host
+          start "Download baseline release v1.6.36" gh release download v1.6.36 --repo kingcharleslzy-ai/dsh-purge --pattern dsh-purge-community-1.6.36.tgz --dir "$RUNNER_TEMP/purge-baseline"
+          start "Download baseline release v1.7.26" gh release download v1.7.26 --repo kingcharleslzy-ai/dsh-purge --pattern dsh-purge-community-1.7.26.tgz --dir "$RUNNER_TEMP/purge-baseline"
+          start "Pack candidate archive" npm pack --ignore-scripts
+
+          electron_pid=""
+          prompt_pid=""
+          if [ "$RUNNER_OS" != Linux ]; then
+            install_linked_electron > "$log_dir/electron" 2>&1 &
+            electron_pid=$!
+          fi
+          if [ "$RUNNER_OS" = macOS ]; then
+            install_macos_prompt_fixtures > "$log_dir/prompt" 2>&1 &
+            prompt_pid=$!
+          fi
+
+          failed=0
+          for i in "${!pids[@]}"; do
+            status=0
+            wait "${pids[$i]}" || status=$?
+            echo "::group::${titles[$i]} (exit $status, ${SECONDS}s)"
+            cat "$log_dir/$i"
+            echo "::endgroup::"
+            if [ "$status" -ne 0 ]; then
+              echo "::error::${titles[$i]} failed with exit code $status"
+              failed=1
+            fi
+          done
+          rm -rf "$RUNNER_TEMP/npm-cache-host"
+          if [ "$failed" -ne 0 ]; then
+            if [ -n "$electron_pid" ]; then wait "$electron_pid" || true; fi
+            if [ -n "$prompt_pid" ]; then wait "$prompt_pid" || true; fi
+            rm -rf "$log_dir" "$RUNNER_TEMP/npm-cache-electron" "$RUNNER_TEMP/npm-cache-prompt"
+            exit 1
+          fi
+
           node --expose-internals test/fixtures/preset-ownership/run.mjs "$PURGE_TEST_NPM_ROOT"
           export PATH="$PURGE_TEST_NPM_ROOT/node_modules/.bin:$PATH"
-          gh release download v1.6.36 --repo kingcharleslzy-ai/dsh-purge --pattern dsh-purge-community-1.6.36.tgz --dir "$RUNNER_TEMP/purge-baseline"
-          npm pack --ignore-scripts
-          node scripts/check-npm-install-runtime.mjs "$RUNNER_TEMP/purge-baseline/dsh-purge-community-1.6.36.tgz" "dsh-purge-community-$(node -p 'require("./package.json").version').tgz"
-          gh release download v1.7.26 --repo kingcharleslzy-ai/dsh-purge --pattern dsh-purge-community-1.7.26.tgz --dir "$RUNNER_TEMP/purge-baseline"
-          node test/fixtures/upgrade-imports.mjs "$RUNNER_TEMP/purge-baseline/dsh-purge-community-1.7.26.tgz" "dsh-purge-community-$(node -p 'require("./package.json").version').tgz"
+          node scripts/check-npm-install-runtime.mjs "$RUNNER_TEMP/purge-baseline/dsh-purge-community-1.6.36.tgz" "$candidate"
+          node test/fixtures/upgrade-imports.mjs "$RUNNER_TEMP/purge-baseline/dsh-purge-community-1.7.26.tgz" "$candidate"
           PURGE_TEST_HOST="$PURGE_TEST_NPM_ROOT/node_modules/@deepseek-ai" node scripts/check-native-skills-runtime.mjs
           export PURGE_LINK_TEST_CLI="$PURGE_TEST_NPM_ROOT/node_modules/@deepseek-ai/dsh/lib/bin.js"
           export PURGE_LINK_TEST_PNPM="$PURGE_TEST_NPM_ROOT/node_modules/pnpm/bin/pnpm.cjs"
           engine="$(command -v node)"
           if [ "$RUNNER_OS" != Linux ]; then
-            npm install --prefix "$RUNNER_TEMP/linked-electron" --no-package-lock --no-audit --no-fund electron@44.7.0
-            node "$RUNNER_TEMP/linked-electron/node_modules/electron/install.js"
+            e_status=0
+            wait "$electron_pid" || e_status=$?
+            echo "::group::Install Electron 44.7.0 runtime (exit $e_status, ${SECONDS}s)"
+            cat "$log_dir/electron"
+            echo "::endgroup::"
+            rm -rf "$RUNNER_TEMP/npm-cache-electron"
+            if [ "$e_status" -ne 0 ]; then
+              echo "::error::Install Electron 44.7.0 runtime failed with exit code $e_status"
+              if [ -n "$prompt_pid" ]; then wait "$prompt_pid" || true; fi
+              rm -rf "$log_dir" "$RUNNER_TEMP/npm-cache-prompt"
+              exit "$e_status"
+            fi
             if [ "$RUNNER_OS" = Windows ]; then
               engine="$RUNNER_TEMP/linked-electron/node_modules/electron/dist/electron.exe"
             else
@@ -235,15 +390,38 @@ jobs:
             export ELECTRON_RUN_AS_NODE=1
           fi
           "$engine" --test test/remove-tree.test.mjs
-          "$engine" scripts/check-linked-install-runtime.mjs "$RUNNER_TEMP/purge-baseline/dsh-purge-community-1.6.36.tgz" "dsh-purge-community-$(node -p 'require("./package.json").version').tgz"
-          "$engine" scripts/check-npm-alias-runtime.mjs "$RUNNER_TEMP/purge-baseline/dsh-purge-community-1.6.36.tgz" "dsh-purge-community-$(node -p 'require("./package.json").version').tgz"
+          "$engine" scripts/check-linked-install-runtime.mjs "$RUNNER_TEMP/purge-baseline/dsh-purge-community-1.6.36.tgz" "$candidate"
+          "$engine" scripts/check-npm-alias-runtime.mjs "$RUNNER_TEMP/purge-baseline/dsh-purge-community-1.6.36.tgz" "$candidate"
+          if [ "$RUNNER_OS" = macOS ]; then
+            p_status=0
+            wait "$prompt_pid" || p_status=$?
+            echo "::group::Install macOS prompt 0.2.2/0.3.0 fixtures (exit $p_status, ${SECONDS}s)"
+            cat "$log_dir/prompt"
+            echo "::endgroup::"
+            rm -rf "$RUNNER_TEMP/npm-cache-prompt"
+            if [ "$p_status" -ne 0 ]; then
+              echo "::error::Install macOS prompt fixtures failed with exit code $p_status"
+              rm -rf "$log_dir"
+              exit "$p_status"
+            fi
+          fi
+          rm -rf "$log_dir"
+      - name: Official prompt, persona and fresh-session checks in isolated Electron (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          runtime="$RUNNER_TEMP/purge-native-prompt-022"
+          export PURGE_TEST_HOST="$runtime/node_modules/@deepseek-ai"
+          export PURGE_ELECTRON_EXEC="$RUNNER_TEMP/linked-electron/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron"
+          node scripts/check-native-prompt-electron.mjs
+          node scripts/check-prompt-030.mjs "$RUNNER_TEMP/purge-native-prompt-030"
+          ELECTRON_RUN_AS_NODE=1 "$PURGE_ELECTRON_EXEC" scripts/check-evidence-tools-runtime.mjs "$runtime"
+          node --test test/prompt-preservation.test.mjs
+          node scripts/check-fresh-session-030.mjs "$RUNNER_TEMP/purge-native-prompt-030rc2"
 
   native-prompt-022:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -299,16 +477,49 @@ jobs:
         env: *npm-ci-cache
       - run: npm --prefix packages/purge-panel ci --ignore-scripts --legacy-peer-deps
         env: *npm-ci-cache
-      - name: Install isolated official host and published rewind client
+      - name: Install isolated official hosts and published rewind client
         shell: bash
         run: |
           set -euo pipefail
-          prefix="$RUNNER_TEMP/dsh-web-test"
-          npm install --prefix "$prefix" --ignore-scripts --no-audit --no-fund @deepseek-ai/dsh@0.2.2-rc.3 playwright-core@1.56.1
-          cd "$prefix"
-          archive=$(npm pack --ignore-scripts --silent dsh-rewind-plugin@0.24.0)
-          mkdir node_modules/dsh-rewind-plugin
-          tar -xzf "$archive" --strip-components=1 -C node_modules/dsh-rewind-plugin
+          log_dir="$(mktemp -d)"
+          pids=() titles=()
+          start() {
+            titles+=("$1")
+            shift
+            "$@" > "$log_dir/${#pids[@]}" 2>&1 &
+            pids+=($!)
+          }
+          install_web_host() {
+            set -euo pipefail
+            local prefix="$RUNNER_TEMP/dsh-web-test"
+            npm_config_cache="$RUNNER_TEMP/npm-cache-web" npm install --prefix "$prefix" --ignore-scripts --no-audit --no-fund @deepseek-ai/dsh@0.2.2-rc.3 playwright-core@1.56.1
+            cd "$prefix"
+            local archive
+            archive=$(npm_config_cache="$RUNNER_TEMP/npm-cache-web" npm pack --ignore-scripts --silent dsh-rewind-plugin@0.24.0)
+            mkdir node_modules/dsh-rewind-plugin
+            tar -xzf "$archive" --strip-components=1 -C node_modules/dsh-rewind-plugin
+          }
+          install_alpha_host() {
+            set -euo pipefail
+            local prefix="$RUNNER_TEMP/purge-alpha-owner"
+            npm_config_cache="$RUNNER_TEMP/npm-cache-alpha" npm install --prefix "$prefix" --ignore-scripts --no-audit --no-fund @deepseek-ai/dsh@0.2.3-alpha.2 playwright-core@1.56.1
+          }
+          start "Install dsh-web-test (0.2.2-rc.3 + rewind 0.24.0)" install_web_host
+          start "Install purge-alpha-owner (0.2.3-alpha.2)" install_alpha_host
+          failed=0
+          for i in "${!pids[@]}"; do
+            status=0
+            wait "${pids[$i]}" || status=$?
+            echo "::group::${titles[$i]} (exit $status, ${SECONDS}s)"
+            cat "$log_dir/$i"
+            echo "::endgroup::"
+            if [ "$status" -ne 0 ]; then
+              echo "::error::${titles[$i]} failed with exit code $status"
+              failed=1
+            fi
+          done
+          rm -rf "$log_dir" "$RUNNER_TEMP/npm-cache-web" "$RUNNER_TEMP/npm-cache-alpha"
+          exit "$failed"
       - name: Official DSH authentication, command menus and native file chooser
         run: node scripts/check-web-owner-menu.mjs "$env:RUNNER_TEMP/dsh-web-test"
       - name: Shipped panel refresh in Chrome
@@ -325,6 +536,4 @@ jobs:
         shell: bash
         run: |
           set -eu
-          prefix="$RUNNER_TEMP/purge-alpha-owner"
-          npm install --prefix "$prefix" --ignore-scripts --no-audit --no-fund @deepseek-ai/dsh@0.2.3-alpha.2 playwright-core@1.56.1
-          node scripts/check-web-owner-menu.mjs "$prefix" --owner-only
+          node scripts/check-web-owner-menu.mjs "$RUNNER_TEMP/purge-alpha-owner" --owner-only
